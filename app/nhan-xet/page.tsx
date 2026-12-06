@@ -11,6 +11,15 @@ type StudentRow = { id: number; name: string; note: string; progress: string };
 
 const emptyRow = (id: number): StudentRow => ({ id, name: "", note: "", progress: "" });
 
+/** One turn of the "ask AI to edit" chat */
+type ChatMessage = { role: "user" | "assistant"; text: string; isError?: boolean };
+
+const EDIT_SUGGESTIONS = [
+  "Viết ngắn gọn hơn",
+  "Giọng văn mềm mại, ấm áp hơn",
+  "Lời khuyên cụ thể hơn",
+];
+
 const SESSION_TYPES: { id: SessionType; icon: string; label: string; desc: string }[] = [
   { id: "thuong", icon: "📚", label: "Buổi học thường", desc: "Dạy kiến thức mới + thực hành" },
   { id: "checkpoint", icon: "📝", label: "Buổi Checkpoint", desc: "Kiểm tra định kỳ, nhận xét gọn" },
@@ -92,6 +101,12 @@ export default function NhanXetPage() {
   const [error, setError] = useState("");
   const [isDark, setIsDark] = useState(false);
   const [toastMessage, setToastMessage] = useState("");
+
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState("");
+  const [isEditing, setIsEditing] = useState(false);
+  const [undoStack, setUndoStack] = useState<string[]>([]);
+  const chatEndRef = useRef<HTMLDivElement>(null);
 
   const nextRowId = useRef(3);
   const draftRestored = useRef(false);
@@ -222,6 +237,7 @@ export default function NhanXetPage() {
     setNextSession("");
     setOutput("");
     setError("");
+    resetChat();
     showToast("Đã xoá nháp — sẵn sàng nhập buổi mới.");
   };
 
@@ -351,6 +367,7 @@ export default function NhanXetPage() {
 
       setProgress(100);
       setOutput(data.text);
+      resetChat();
     } catch (err) {
       setProgress(0);
       setError(err instanceof Error ? err.message : "Không thể kết nối với server");
@@ -358,6 +375,86 @@ export default function NhanXetPage() {
       clearInterval(progressInterval);
       setTimeout(() => setIsLoading(false), 400);
     }
+  };
+
+  function resetChat() {
+    setChatMessages([]);
+    setChatInput("");
+    setUndoStack([]);
+  }
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [chatMessages, isEditing]);
+
+  /** Ask the AI to revise the current feedback text (including any manual edits) */
+  const handleEditRequest = async (text?: string) => {
+    const instruction = (text ?? chatInput).trim();
+    if (!instruction || !output || isEditing) return;
+    if (!hasApiKey) {
+      showToast("Cần nhập Gemini API Key trước khi nhờ AI chỉnh sửa.");
+      return;
+    }
+
+    const history = chatMessages.filter((m) => !m.isError).map(({ role, text }) => ({ role, text }));
+    setChatMessages((msgs) => [...msgs, { role: "user", text: instruction }]);
+    setChatInput("");
+    setIsEditing(true);
+
+    try {
+      const response = await fetch("/api/nhan-xet/chinh-sua", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ apiKey: apiKey.trim(), document: output, instruction, history }),
+      });
+      const raw = await response.text();
+      let data: { text?: string; reply?: string; error?: string } | null = null;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        data = null;
+      }
+      if (!data) {
+        throw new Error(
+          response.status === 504 || /TIMEOUT/i.test(raw)
+            ? "Máy chủ xử lý quá lâu nên bị ngắt. Vui lòng gửi lại yêu cầu."
+            : `Máy chủ trả về lỗi không mong muốn (mã ${response.status}).`
+        );
+      }
+      if (!response.ok || !data.text) throw new Error(data.error || "Đã xảy ra lỗi");
+
+      const revised = data.text;
+      const before = output;
+      if (revised !== before) {
+        setUndoStack((stack) => [...stack.slice(-19), before]);
+        setOutput(revised);
+      }
+      setChatMessages((msgs) => [
+        ...msgs,
+        {
+          role: "assistant",
+          text: revised === before ? `${data.reply} (Bản nhận xét không thay đổi.)` : data.reply || "Đã sửa xong.",
+        },
+      ]);
+    } catch (err) {
+      setChatMessages((msgs) => [
+        ...msgs,
+        {
+          role: "assistant",
+          text: err instanceof Error ? err.message : "Không thể kết nối với server",
+          isError: true,
+        },
+      ]);
+    } finally {
+      setIsEditing(false);
+    }
+  };
+
+  const handleUndo = () => {
+    if (undoStack.length === 0 || isEditing) return;
+    setOutput(undoStack[undoStack.length - 1]);
+    setUndoStack((stack) => stack.slice(0, -1));
+    showToast("Đã hoàn tác lần chỉnh sửa gần nhất.");
   };
 
   const handleCopy = () => {
@@ -796,8 +893,101 @@ export default function NhanXetPage() {
               <textarea
                 value={output}
                 onChange={(e) => setOutput(e.target.value)}
-                className="w-full min-h-[600px] rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-5 text-sm leading-relaxed text-zinc-800 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 resize-y"
+                readOnly={isEditing}
+                className={`w-full min-h-[600px] rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-5 text-sm leading-relaxed text-zinc-800 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 resize-y transition-opacity ${
+                  isEditing ? "opacity-60" : ""
+                }`}
               />
+
+              {/* AI EDIT CHAT */}
+              <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/40 dark:bg-indigo-950/20 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-extrabold text-indigo-700 dark:text-indigo-300">
+                      💬 Nhờ AI chỉnh sửa bản nhận xét
+                    </p>
+                    <p className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                      AI sửa trực tiếp vào bản nhận xét phía trên, kể cả những chỗ bạn đã tự sửa tay.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleUndo}
+                    disabled={undoStack.length === 0 || isEditing}
+                    className="shrink-0 text-[11px] font-bold px-3 py-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:text-indigo-600 dark:hover:text-indigo-400 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+                  >
+                    ↩️ Hoàn tác
+                  </button>
+                </div>
+
+                {chatMessages.length > 0 && (
+                  <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                    {chatMessages.map((m, i) => (
+                      <div key={i} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
+                        <div
+                          className={`max-w-[85%] whitespace-pre-wrap rounded-2xl px-3 py-2 text-xs leading-relaxed ${
+                            m.role === "user"
+                              ? "bg-indigo-600 text-white rounded-br-md"
+                              : m.isError
+                                ? "bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-900 rounded-bl-md"
+                                : "bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 border border-zinc-200 dark:border-zinc-700 rounded-bl-md"
+                          }`}
+                        >
+                          {m.isError ? `❌ ${m.text}` : m.text}
+                        </div>
+                      </div>
+                    ))}
+                    {isEditing && (
+                      <div className="flex justify-start">
+                        <div className="rounded-2xl rounded-bl-md px-3 py-2 text-xs bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-500">
+                          ✍️ Đang chỉnh sửa...
+                        </div>
+                      </div>
+                    )}
+                    <div ref={chatEndRef} />
+                  </div>
+                )}
+
+                {chatMessages.length === 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {EDIT_SUGGESTIONS.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => handleEditRequest(s)}
+                        disabled={isEditing}
+                        className="text-[11px] font-semibold px-2.5 py-1 rounded-full border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-zinc-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 disabled:opacity-50 transition-all"
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-end gap-2">
+                  <textarea
+                    value={chatInput}
+                    onChange={(e) => setChatInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        handleEditRequest();
+                      }
+                    }}
+                    rows={2}
+                    placeholder="VD: Phần của bạn An thêm ý con đã tiến bộ (Enter để gửi)"
+                    className={`${inputClass} flex-1 resize-none`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleEditRequest()}
+                    disabled={!chatInput.trim() || isEditing}
+                    className="shrink-0 h-10 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 text-white text-xs font-extrabold shadow-lg shadow-indigo-500/20 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
+                  >
+                    {isEditing ? "..." : "Gửi"}
+                  </button>
+                </div>
+              </div>
             </>
           )}
         </div>
